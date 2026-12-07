@@ -14,7 +14,9 @@ const CSP = [
   "img-src 'self' data:",
 ].join('; ');
 
-const MAX_WS_PAYLOAD = 64 * 1024;
+// Preserve the existing text capacity after adding the larger v2 envelope.
+const HYBRID_ENVELOPE_OVERHEAD = 1158; // Base64(1120 bytes) vs. Base64(256 bytes), plus ,"v":2
+const MAX_WS_PAYLOAD = 64 * 1024 + HYBRID_ENVELOPE_OVERHEAD;
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 
 function isEnabled(value?: string): boolean {

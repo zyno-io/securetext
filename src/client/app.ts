@@ -4,7 +4,10 @@ import {
   importPublicKey,
   encryptPayload,
   decryptPayload,
+  type CryptoVersion,
   type EncryptedPayload,
+  type RecipientKeyPair,
+  type RecipientPublicKey,
 } from './crypto.js';
 import {
   buildShareLink,
@@ -18,29 +21,44 @@ import {
 } from './protocol.js';
 
 interface WsHelloMessage { type: 'hello'; uuid: string }
-interface WsPubkeyMessage { type: 'pubkey'; key: string; mac: string }
-interface WsEncmsgMessage { type: 'encmsg'; key: string; msg: string; iv: string; mac: string }
+interface WsPubkeyMessage { type: 'pubkey'; v?: number; key: string; mac: string }
+interface WsEncmsgMessage { type: 'encmsg'; v?: number; key: string; msg: string; iv: string; mac: string }
 interface WsDisconnectMessage { type: 'sdisconnect' | 'rdisconnect' }
 type WsMessage = WsHelloMessage | WsPubkeyMessage | WsEncmsgMessage | WsDisconnectMessage;
 
+function acceptsVersion(ctx: AppContext, version: number | undefined): boolean {
+  if (version === (ctx.version === 2 ? 2 : undefined)) return true;
+  ctx.error = 'This connection uses a different encryption version. Refresh both pages and create a new link.';
+  ctx.ws.close();
+  return false;
+}
+
 const MESSAGE_HANDLERS: Record<string, (ctx: AppContext, msg: WsMessage) => void | Promise<void>> = {
   hello(ctx, msg) {
-    if (msg.type !== 'hello') return;
+    if (msg.type !== 'hello' || ctx.role !== 'sender') return;
     ctx.link = buildShareLink(location.href, msg.uuid, ctx.sharedSecret!);
   },
 
   async pubkey(ctx, msg) {
-    if (msg.type !== 'pubkey') return;
-    const isValid = await verifyPubkeyMessage(ctx.sharedSecret!, msg.key, msg.mac);
+    if (msg.type !== 'pubkey' || ctx.role !== 'sender' || !ctx.sharedSecret ||
+        !acceptsVersion(ctx, msg.v)) return;
+    const attempt = ++ctx.recipientAttempt;
+    ctx.publicKey = null;
+    ctx.isConnected = false;
+    const isValid = await verifyPubkeyMessage(ctx.version, ctx.sharedSecret, msg.key, msg.mac);
+    if (attempt !== ctx.recipientAttempt) return;
     if (!isValid) {
-      ctx.error = 'Failed to verify the recipient connection. Please ask the recipient for a new link.';
+      ctx.error = 'Failed to verify the recipient connection. Please create a new link.';
       ctx.ws.close();
       return;
     }
 
-    ctx.publicKey = await importPublicKey(msg.key);
+    const publicKey = await importPublicKey(ctx.version, msg.key);
+    const magicNumbers = await deriveMagicNumbers(msg.key);
+    if (attempt !== ctx.recipientAttempt) return;
+    ctx.publicKey = publicKey;
+    ctx.magicNumbers = magicNumbers;
     ctx.isConnected = true;
-    ctx.magicNumbers = await deriveMagicNumbers(msg.key);
   },
 
   sdisconnect(ctx) {
@@ -50,26 +68,30 @@ const MESSAGE_HANDLERS: Record<string, (ctx: AppContext, msg: WsMessage) => void
   },
 
   rdisconnect(ctx) {
+    ctx.recipientAttempt++;
+    ctx.publicKey = null;
     ctx.isConnected = false;
   },
 
   async encmsg(ctx, msg) {
-    if (msg.type !== 'encmsg') return;
+    if (msg.type !== 'encmsg' || ctx.role !== 'receiver' || !ctx.keyPair || !ctx.sharedSecret ||
+        !acceptsVersion(ctx, msg.v)) return;
     try {
       const payload: EncryptedPayload = { key: msg.key, msg: msg.msg, iv: msg.iv };
-      const isValid = await verifyEncryptedPayload(ctx.sharedSecret!, payload, msg.mac);
+      const isValid = await verifyEncryptedPayload(ctx.version, ctx.sharedSecret, payload, msg.mac);
       if (!isValid) {
         ctx.error = 'Failed to verify the message. The data may have been tampered with.';
         ctx.ws.close();
         return;
       }
 
-      ctx.message = await decryptPayload(ctx.keyPair!, payload);
+      ctx.message = await decryptPayload(ctx.keyPair, payload);
       ctx.hasFinished = true;
       ctx.ws.close();
     } catch (err) {
       console.error('Decryption failed:', err);
       ctx.error = 'Failed to decrypt the message. The data may have been corrupted.';
+      ctx.ws.close();
     }
   },
 };
@@ -88,8 +110,10 @@ interface AppContext {
 
   // Internal
   ws: WebSocket;
-  publicKey: CryptoKey | null;
-  keyPair: CryptoKeyPair | null;
+  version: CryptoVersion;
+  recipientAttempt: number;
+  publicKey: RecipientPublicKey | null;
+  keyPair: RecipientKeyPair | null;
   sharedSecret: string | null;
 
   // Alpine magics
@@ -108,6 +132,8 @@ export function app(): Record<string, unknown> {
     hasFinished: false,
     showingAbout: false,
     ws: null!,
+    version: 2,
+    recipientAttempt: 0,
     publicKey: null,
     keyPair: null,
     sharedSecret: null,
@@ -119,12 +145,13 @@ export function app(): Record<string, unknown> {
 
     init(this: AppContext) {
       const baseUrl = location.protocol.replace('http', 'ws') + '//' + location.host + '/ws';
-      const { senderId, sharedSecret, isLegacy } = parseShareHash(location.hash);
-      if (isLegacy) {
+      const { senderId, sharedSecret, version, isInvalid } = parseShareHash(location.hash);
+      if (isInvalid) {
         this.error = 'This link is invalid or has expired. Please ask the sender for a new link.';
         return;
       }
 
+      this.version = version ?? 2;
       this.sharedSecret = sharedSecret ?? createShareSecret();
       const url = senderId ? `${baseUrl}?sender=${encodeURIComponent(senderId)}` : baseUrl;
 
@@ -132,7 +159,12 @@ export function app(): Record<string, unknown> {
 
       this.ws = new WebSocket(url);
       this.ws.addEventListener('open', () => {
-        if (this.role === 'receiver') setupReceiver(this);
+        if (this.role === 'receiver') {
+          setupReceiver(this).catch(() => {
+            this.error = 'Could not set up encryption. Refresh the page and try again.';
+            this.ws.close();
+          });
+        }
       });
       this.ws.addEventListener('message', (e: MessageEvent) => onMessage(this, e));
       this.ws.addEventListener('close', (e: CloseEvent) => {
@@ -175,9 +207,14 @@ export function app(): Record<string, unknown> {
           return;
         }
 
-        const payload = await encryptPayload(this.publicKey!, this.messageInput!);
-        const mac = await signEncryptedPayload(this.sharedSecret, payload);
-        this.ws.send(JSON.stringify({ type: 'encmsg', ...payload, mac }));
+        const publicKey = this.publicKey;
+        const payload = await encryptPayload(publicKey, this.messageInput);
+        const mac = await signEncryptedPayload(this.version, this.sharedSecret, payload);
+        if (this.publicKey !== publicKey || this.ws.readyState !== WebSocket.OPEN) {
+          this.error = 'The recipient disconnected before the message could be sent. Please create a new link.';
+          return;
+        }
+        this.ws.send(JSON.stringify({ type: 'encmsg', v: this.version === 2 ? 2 : undefined, ...payload, mac }));
         this.hasFinished = true;
         this.ws.close();
       } catch (err) {
@@ -189,7 +226,8 @@ export function app(): Record<string, unknown> {
   };
 }
 
-function onMessage(ctx: AppContext, e: MessageEvent) {
+async function onMessage(ctx: AppContext, e: MessageEvent) {
+  if (ctx.error || ctx.hasFinished) return;
   let msg: WsMessage;
   try {
     msg = JSON.parse(e.data);
@@ -198,17 +236,20 @@ function onMessage(ctx: AppContext, e: MessageEvent) {
     return;
   }
 
-  if (!msg.type || typeof msg.type !== 'string') {
+  if (!msg || typeof msg.type !== 'string') {
     console.error('Message missing type field');
     return;
   }
 
   const handler = MESSAGE_HANDLERS[msg.type];
   if (handler) {
-    Promise.resolve(handler(ctx, msg)).catch((err) => {
+    try {
+      await handler(ctx, msg);
+    } catch (err) {
       console.error('Error handling message:', err);
-      ctx.error = 'An error occurred while processing data. Please refresh and try again.';
-    });
+      ctx.error = 'An error occurred while processing encrypted data. Please refresh and try again.';
+      ctx.ws.close();
+    }
   } else {
     console.error('Unexpected message type:', msg.type);
   }
@@ -221,10 +262,10 @@ async function setupReceiver(ctx: AppContext) {
     return;
   }
 
-  ctx.keyPair = await generateKeyPair();
+  ctx.keyPair = await generateKeyPair(ctx.version);
   const publicKey = await exportPublicKey(ctx.keyPair);
   ctx.magicNumbers = await deriveMagicNumbers(publicKey);
-  const mac = await signPubkeyMessage(ctx.sharedSecret, publicKey);
-  ctx.ws.send(JSON.stringify({ type: 'pubkey', key: publicKey, mac }));
+  const mac = await signPubkeyMessage(ctx.version, ctx.sharedSecret, publicKey);
+  ctx.ws.send(JSON.stringify({ type: 'pubkey', v: ctx.version === 2 ? 2 : undefined, key: publicKey, mac }));
   ctx.isConnected = true;
 }

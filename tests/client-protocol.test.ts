@@ -1,3 +1,4 @@
+import { Base64 } from 'js-base64';
 import { expect, it } from 'vitest';
 import {
   decryptPayload,
@@ -18,49 +19,62 @@ import {
 } from '../src/client/protocol.js';
 
 function tamper(value: string): string {
-  const lastChar = value.at(-1) === 'A' ? 'B' : 'A';
-  return `${value.slice(0, -1)}${lastChar}`;
+  const bytes = Base64.toUint8Array(value);
+  bytes[0] ^= 1;
+  return Base64.fromUint8Array(bytes);
 }
 
-it('round-trips the share link secret through the URL fragment', () => {
+it('selects the suite from the share link and preserves existing authenticated links', () => {
   const sharedSecret = createShareSecret();
   const link = buildShareLink('https://securetext.example/', 'sender123', sharedSecret);
-  const parsed = parseShareHash(new URL(link).hash);
-
-  expect(parsed).toEqual({
+  expect(new URL(link).hash).toBe(`#v2.sender123.${sharedSecret}`);
+  expect(parseShareHash(new URL(link).hash)).toEqual({
     senderId: 'sender123',
     sharedSecret,
-    isLegacy: false,
+    version: 2,
+    isInvalid: false,
+  });
+  expect(parseShareHash(`#sender123.${sharedSecret}`)).toEqual({
+    senderId: 'sender123',
+    sharedSecret,
+    version: 1,
+    isInvalid: false,
   });
 });
 
-it('treats legacy links without a fragment secret as unsupported', () => {
-  expect(parseShareHash('#legacySender')).toEqual({
-    senderId: null,
-    sharedSecret: null,
-    isLegacy: true,
-  });
+it('rejects links without a full secret and links with unknown versions', () => {
+  expect(parseShareHash('#legacySender').isInvalid).toBe(true);
+  expect(parseShareHash('#v2.sender123.tooShort').isInvalid).toBe(true);
+  expect(parseShareHash(`#v3.sender123.${createShareSecret()}`).isInvalid).toBe(true);
 });
 
-it('authenticates the receiver public key before the sender accepts it', async () => {
+it.each([1, 2] as const)('authenticates the v%i receiver public key and payload', async (version) => {
   const sharedSecret = createShareSecret();
-  const keyPair = await generateKeyPair();
-  const publicKey = await exportPublicKey(keyPair);
-  const mac = await signPubkeyMessage(sharedSecret, publicKey);
+  const otherVersion = version === 1 ? 2 : 1;
+  const receiverKeys = await generateKeyPair(version);
+  const publicKey = await exportPublicKey(receiverKeys);
+  const keyMAC = await signPubkeyMessage(version, sharedSecret, publicKey);
+  await expect(verifyPubkeyMessage(version, sharedSecret, publicKey, keyMAC)).resolves.toBe(true);
+  await expect(verifyPubkeyMessage(version, sharedSecret, tamper(publicKey), keyMAC)).resolves.toBe(false);
+  await expect(verifyPubkeyMessage(otherVersion, sharedSecret, publicKey, keyMAC)).resolves.toBe(false);
+  await expect(deriveMagicNumbers(publicKey)).resolves.toHaveLength(3);
 
-  expect(await verifyPubkeyMessage(sharedSecret, publicKey, mac)).toBe(true);
-  expect(await verifyPubkeyMessage(sharedSecret, tamper(publicKey), mac)).toBe(false);
-  expect(await deriveMagicNumbers(publicKey)).toHaveLength(3);
-});
+  const receiverPublicKey = await importPublicKey(version, publicKey);
+  const payload = await encryptPayload(receiverPublicKey, 'top secret 🔐');
+  const mac = await signEncryptedPayload(version, sharedSecret, payload);
+  await expect(verifyEncryptedPayload(version, sharedSecret, payload, mac)).resolves.toBe(true);
+  await expect(verifyEncryptedPayload(otherVersion, sharedSecret, payload, mac)).resolves.toBe(false);
+  for (const field of ['key', 'iv', 'msg'] as const) {
+    await expect(verifyEncryptedPayload(version, sharedSecret, { ...payload, [field]: tamper(payload[field]) }, mac))
+      .resolves.toBe(false);
+  }
+  await expect(decryptPayload(receiverKeys, payload)).resolves.toBe('top secret 🔐');
 
-it('authenticates encrypted payloads before decrypting them', async () => {
-  const sharedSecret = createShareSecret();
-  const receiverKeyPair = await generateKeyPair();
-  const receiverPublicKey = await importPublicKey(await exportPublicKey(receiverKeyPair));
-  const payload = await encryptPayload(receiverPublicKey, 'top secret');
-  const mac = await signEncryptedPayload(sharedSecret, payload);
-
-  expect(await verifyEncryptedPayload(sharedSecret, payload, mac)).toBe(true);
-  expect(await verifyEncryptedPayload(sharedSecret, { ...payload, msg: tamper(payload.msg) }, mac)).toBe(false);
-  expect(await decryptPayload(receiverKeyPair, payload)).toBe('top secret');
+  if (version === 2) {
+    expect(Base64.toUint8Array(publicKey)).toHaveLength(1216);
+    expect(Base64.toUint8Array(payload.key)).toHaveLength(1120);
+    await expect(decryptPayload(receiverKeys, { ...payload, key: tamper(payload.key) })).rejects.toThrow();
+    const otherKeys = await generateKeyPair(version);
+    await expect(decryptPayload(otherKeys, payload)).rejects.toThrow();
+  }
 });
