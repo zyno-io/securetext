@@ -2,33 +2,32 @@
 
 End-to-end encrypted text sharing — no accounts, no storage, no history.
 
-A relay server (hosted by [Zyno Consulting](https://zyno.io)) connects the sender and receiver's browsers, but it only ever sees encrypted ciphertext and HMAC signatures. It never has access to the shared secret, the plaintext, or the encryption keys.
+A relay server hosted by [Zyno Consulting](https://zyno.io) connects the sender's and receiver's browsers. The relay forwards public keys, ciphertext and authentication tags. The shared secret, plaintext and private keys stay in the browsers.
 
 ## How it works
 
-1. The **sender** opens securetext.io and gets a share link. The link contains a random shared secret in the URL fragment, which browsers never send to the server.
-2. The **receiver** opens the link. Their browser generates an RSA-2048 key pair and sends the public key through the relay, along with an HMAC-SHA-256 proof derived from the shared secret.
-3. The **sender's** browser verifies the HMAC before trusting the key. The connection is cryptographically authenticated at this point. Three magic numbers derived from the public key are also displayed so both sides can visually confirm the connection if desired.
-4. The **sender** encrypts the message with a random 128-bit AES-GCM key, wraps that key with the receiver's RSA public key, and signs the entire payload with the shared secret. Only the resulting ciphertext and signatures pass through the relay.
-5. The **receiver** verifies the signature, decrypts the AES key with their private RSA key, and recovers the message.
+1. The sender's browser creates a link with a 256-bit random secret in its URL fragment. The browser sends the relay only the session identifier.
+2. The receiver generates a fresh X-Wing key pair and authenticates the public key and protocol version with HMAC-SHA-256 using the link secret. The sender verifies the tag before trusting the key. Both browsers also display three numbers derived from the public key for optional comparison.
+3. The sender encapsulates to the receiver's public key using X-Wing, which combines X25519 with FIPS 203 ML-KEM-768. HKDF-SHA-256 derives an AES-256-GCM key from the resulting secret. The sender encrypts the text and authenticates the encapsulation, nonce and ciphertext with the link secret.
+4. The receiver verifies the tag, decapsulates the shared key material, and decrypts the text. The session uses possession of the link secret to authenticate peers.
 
-## What the relay server sees
+## Link and rollout compatibility
+
+New links use `#v2.SESSION.SECRET` and require the hybrid suite. Hybrid messages carry `v: 2` and their HMACs use a separate version domain. Refresh both browsers and create a fresh link if a cached client cannot read the new version.
+
+Updated receivers continue to open existing `#SESSION.SECRET` links from an already-open legacy sender using RSA-OAEP-2048, AES-128-GCM and the original HMAC format. A v2 session rejects legacy messages without retrying. The WebSocket relay continues to forward opaque messages. The updated relay's message limit accounts for the larger encapsulation and preserves the previous text capacity. Existing sessions expire after five minutes of inactivity.
 
 | Data | Visible to relay? |
 |---|---|
-| Shared secret | No — stays in URL fragment |
-| RSA private key | No — never leaves receiver's browser |
-| AES encryption key | No — RSA-encrypted |
-| Plaintext message | No — AES-GCM encrypted |
-| RSA public key (encrypted form) | Yes |
-| HMAC signatures | Yes |
-| Encrypted ciphertext | Yes |
-| IP addresses | Yes |
+| Session ID and IP addresses | Yes |
+| Receiver public key, encapsulation and nonce | Yes |
+| HMAC tags and encrypted text | Yes |
+| Link secret, private keys, AES key and plaintext | No |
 
 ## Tech stack
 
 - **Server:** Node.js, Fastify, WebSocket (`ws`)
-- **Client:** Alpine.js, Web Crypto API, bundled with esbuild
+- **Client:** Alpine.js, Web Crypto API and Noble Post-Quantum, bundled with esbuild
 - **Language:** TypeScript (server + client)
 - **Package manager:** Yarn Berry
 
