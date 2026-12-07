@@ -76,6 +76,7 @@ const MESSAGE_HANDLERS: Record<string, (ctx: AppContext, msg: WsMessage) => void
   async encmsg(ctx, msg) {
     if (msg.type !== 'encmsg' || ctx.role !== 'receiver' || !ctx.keyPair || !ctx.sharedSecret ||
         !acceptsVersion(ctx, msg.v)) return;
+    ctx.receivingMessage = true;
     try {
       const payload: EncryptedPayload = { key: msg.key, msg: msg.msg, iv: msg.iv };
       const isValid = await verifyEncryptedPayload(ctx.version, ctx.sharedSecret, payload, msg.mac);
@@ -92,6 +93,8 @@ const MESSAGE_HANDLERS: Record<string, (ctx: AppContext, msg: WsMessage) => void
       console.error('Decryption failed:', err);
       ctx.error = 'Failed to decrypt the message. The data may have been corrupted.';
       ctx.ws.close();
+    } finally {
+      ctx.receivingMessage = false;
     }
   },
 };
@@ -112,6 +115,7 @@ interface AppContext {
   ws: WebSocket;
   version: CryptoVersion;
   recipientAttempt: number;
+  receivingMessage: boolean;
   publicKey: RecipientPublicKey | null;
   keyPair: RecipientKeyPair | null;
   sharedSecret: string | null;
@@ -134,6 +138,7 @@ export function app(): Record<string, unknown> {
     ws: null!,
     version: 2,
     recipientAttempt: 0,
+    receivingMessage: false,
     publicKey: null,
     keyPair: null,
     sharedSecret: null,
@@ -168,7 +173,7 @@ export function app(): Record<string, unknown> {
       });
       this.ws.addEventListener('message', (e: MessageEvent) => onMessage(this, e));
       this.ws.addEventListener('close', (e: CloseEvent) => {
-        if (this.hasFinished || this.error) return;
+        if (this.hasFinished || this.error || this.receivingMessage) return;
         if (e.code === 4404) {
           this.error = 'This link is invalid or has expired.';
         } else if (e.code === 4409) {
@@ -180,6 +185,7 @@ export function app(): Record<string, unknown> {
         }
       });
       this.ws.addEventListener('error', () => {
+        if (this.hasFinished || this.error || this.receivingMessage) return;
         this.error = 'There was an issue connecting to the server. Please refresh the page and try again.';
       });
 
@@ -227,7 +233,8 @@ export function app(): Record<string, unknown> {
 }
 
 async function onMessage(ctx: AppContext, e: MessageEvent) {
-  if (ctx.error || ctx.hasFinished) return;
+  // The relay can close immediately after forwarding the one encrypted message.
+  if (ctx.error || ctx.hasFinished || ctx.receivingMessage) return;
   let msg: WsMessage;
   try {
     msg = JSON.parse(e.data);
